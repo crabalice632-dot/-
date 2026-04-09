@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <title>复旦石楠花预警地图 3.0</title>
+    
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    
+    <style>
+        body, html { margin: 0; padding: 0; height: 100%; font-family: sans-serif; }
+        #map { width: 100%; height: 100vh; }
+        
+        .leaflet-popup-content { font-size: 15px; line-height: 1.6; min-width: 180px; }
+        .tag { display: inline-block; padding: 2px 6px; border-radius: 4px; color: white; font-size: 12px; margin-right: 5px; }
+        .tag-smell { background-color: #d32f2f; } 
+        .tag-size { background-color: #f57c00; } 
+        
+        /* 删除按钮样式 */
+        .btn-delete-popup {
+            background-color: #ffebee;
+            color: #d32f2f;
+            border: 1px solid #ef9a9a;
+            border-radius: 4px;
+            padding: 5px;
+            width: 100%;
+            margin-top: 10px;
+            cursor: pointer;
+            font-weight: bold;
+        }
+
+        #input-panel {
+            display: none; position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            z-index: 9999; background: white; padding: 20px; border-radius: 12px;
+            box-shadow: 0 4px 20px rgba(0,0,0,0.3); width: 80%; max-width: 320px;
+        }
+        #input-panel h3 { margin-top: 0; font-size: 18px; text-align: center;}
+        .form-group { margin-bottom: 15px; }
+        .form-group label { display: block; font-weight: bold; margin-bottom: 5px; font-size: 14px;}
+        .form-group select, .form-group input { width: 100%; padding: 8px; border: 1px solid #ccc; border-radius: 6px; box-sizing: border-box;}
+        .btn-group { display: flex; justify-content: space-between; margin-top: 20px;}
+        .btn { padding: 10px 20px; border: none; border-radius: 6px; font-weight: bold; width: 45%; cursor: pointer;}
+        .btn-submit { background-color: #4CAF50; color: white; }
+        .btn-cancel { background-color: #f44336; color: white; }
+    </style>
+</head>
+<body>
+
+    <div id="map"></div>
+
+    <div id="input-panel">
+        <h3>📍 新增石楠花记录</h3>
+        <div class="form-group">
+            <label>👃 气味杀伤力:</label>
+            <select id="smell">
+                <option value="微弱 (还能呼吸)">微弱 (还能呼吸)</option>
+                <option value="浓郁 (需要屏息)">浓郁 (需要屏息)</option>
+                <option value="致死量 (快逃！)">致死量 (快逃！)</option>
+            </select>
+        </div>
+        <div class="form-group">
+            <label>🌳 规模大小:</label>
+            <select id="size">
+                <option value="零星几棵">零星几棵</option>
+                <option value="一小片">一小片</option>
+                <option value="花海包围 (毒气室)">花海包围 (毒气室)</option>
+            </select>
+        </div>
+        <div class="form-group">
+            <label>📝 补充情报 (选填):</label>
+            <input type="text" id="desc" placeholder="比如：在某宿舍楼下...">
+        </div>
+        <div class="btn-group">
+            <button class="btn btn-cancel" onclick="closePanel()">取消</button>
+            <button class="btn btn-submit" onclick="submitData()">提交</button>
+        </div>
+    </div>
+
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+    
+    <script>
+        // ==========================================
+        // ⚠️ 填入你的信息 ⚠️
+        const supabaseUrl = 'https://jaexnhqaeqqejzgopost.supabase.co'; 
+        const supabaseKey = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImphZXhuaHFhZXFxZWp6Z29wb3N0Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzU2OTA1NTMsImV4cCI6MjA5MTI2NjU1M30.vGUgTVqz9GIQszMU8GNtE5BDlvCcURCknTGp2UqXtF8'; 
+        // ==========================================
+        
+        const supabaseClient = window.supabase.createClient(supabaseUrl, supabaseKey);
+
+        var map = L.map('map').setView([31.2986, 121.5035], 16);
+        L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', {
+            maxZoom: 19, attribution: '© OpenStreetMap © CARTO'
+        }).addTo(map);
+
+        // 【新增】：创建一个字典，用来保存所有在地图上画出来的标记，方便后续精确删除
+        let markersOnMap = {}; 
+        let currentClickLatLng = null;
+
+        // ==========================================
+        // 渲染地图标记（增加了删除按钮）
+        // ==========================================
+        function addMarkerToMap(id, lat, lng, smell, size, desc) {
+            let safeSmell = smell || '未知';
+            let safeSize = size || '未知';
+            let safeDesc = desc || '无补充';
+
+            // 在气泡的最下方，加入了一个删除按钮，并绑定了 deleteRecord 函数
+            let popupContent = `
+                <div>
+                    <span class="tag tag-smell">气味: ${safeSmell}</span>
+                    <span class="tag tag-size">规模: ${safeSize}</span>
+                    <br><br>
+                    <strong>情报：</strong>${safeDesc}
+                    <button class="btn-delete-popup" onclick="deleteRecord('${id}')">🗑️ 删除此记录</button>
+                </div>
+            `;
+            
+            // 画出标记，并把它存进我们的字典里
+            let marker = L.marker([lat, lng]).addTo(map).bindPopup(popupContent);
+            markersOnMap[id] = marker; 
+        }
+
+        // ==========================================
+        // 核心 1：加载历史数据
+        // ==========================================
+        async function loadExistingFlowers() {
+            const { data, error } = await supabaseClient.from('flowers').select('*');
+            if (data) {
+                data.forEach(flower => {
+                    // 注意这里把 flower.id 传了进去
+                    addMarkerToMap(flower.id, flower.lat, flower.lng, flower.smell, flower.size, flower.description);
+                });
+            }
+        }
+        loadExistingFlowers();
+
+        // 绑定点击事件，打开面板
+        map.on('click', function(e) {
+            currentClickLatLng = e.latlng;
+            document.getElementById('input-panel').style.display = 'block'; 
+        });
+
+        function closePanel() {
+            document.getElementById('input-panel').style.display = 'none';
+        }
+
+        // ==========================================
+        // 核心 2：上传新数据
+        // ==========================================
+        async function submitData() {
+            const smellVal = document.getElementById('smell').value;
+            const sizeVal = document.getElementById('size').value;
+            const descVal = document.getElementById('desc').value;
+
+            document.querySelector('.btn-submit').innerText = "上传中...";
+
+            // 【关键修改】：结尾加了 .select()！
+            // 这样上传成功后，云端会立刻把刚生成的那条包含新 id 的数据返回给我们
+            const { data, error } = await supabaseClient.from('flowers').insert([
+                { 
+                    lat: currentClickLatLng.lat, 
+                    lng: currentClickLatLng.lng, 
+                    description: descVal,
+                    smell: smellVal, 
+                    size: sizeVal    
+                }
+            ]).select();
+
+            if (error) {
+                alert("上传失败！");
+                console.error(error);
+            } else {
+                // 取出云端刚刚生成的新数据的 id
+                const newRecordId = data[0].id;
+                addMarkerToMap(newRecordId, currentClickLatLng.lat, currentClickLatLng.lng, smellVal, sizeVal, descVal);
+            }
+
+            document.querySelector('.btn-submit').innerText = "提交";
+            document.getElementById('desc').value = ''; 
+            closePanel();
+        }
+
+        // ==========================================
+        // 核心 3：删除数据
+        // ==========================================
+        async function deleteRecord(recordId) {
+            // 弹窗确认一下，防止手抖误触
+            if (!confirm("确定要删除这条石楠花预警吗？")) {
+                return; 
+            }
+
+            // 1. 告诉云端数据库，删除这条 id 的数据
+            const { error } = await supabaseClient
+                .from('flowers')
+                .delete()
+                .eq('id', recordId);
+
+            if (error) {
+                alert("删除失败，请检查网络！");
+                console.error("删除错误:", error);
+            } else {
+                // 2. 如果云端删除成功，从地图上把这个图标抹掉
+                if (markersOnMap[recordId]) {
+                    map.removeLayer(markersOnMap[recordId]); // 抹除标记
+                    delete markersOnMap[recordId]; // 从字典里彻底清理
+                }
+            }
+        }
+    </script>
+</body>
+</html>
